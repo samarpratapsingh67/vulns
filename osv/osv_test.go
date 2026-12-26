@@ -2,12 +2,14 @@ package osv
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -320,36 +322,85 @@ func TestDistroPackagesUseOSVDistroEcosystem(t *testing.T) {
 				if !strings.Contains(body, want) {
 					t.Errorf("request %s does not contain %s", body, want)
 				}
+				// OSV files distribution packages under their bare name: Debian / curl, not debian/curl.
+				if !strings.Contains(body, `"name":"curl"`) {
+					t.Errorf("request %s does not name the package curl", body)
+				}
 			}
 		})
 	}
 }
 
-func TestUnknownDistroIdentityRejected(t *testing.T) {
+func TestPackagesWithoutOSVEcosystemAreNotQueried(t *testing.T) {
 	var requests []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		requests = append(requests, string(body))
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"results":[{}]}`))
+		if r.URL.Path != "/querybatch" {
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		var req struct {
+			Queries []struct {
+				Package struct {
+					Name string `json:"name"`
+				} `json:"package"`
+			} `json:"queries"`
+		}
+		_ = json.Unmarshal(body, &req)
+		results := make([]string, len(req.Queries))
+		for i, q := range req.Queries {
+			results[i] = `{"vulns":[{"id":"` + q.Package.Name + `"}]}`
+		}
+		_, _ = w.Write([]byte(`{"results":[` + strings.Join(results, ",") + `]}`))
 	}))
 	defer server.Close()
 	source := New(WithBaseURL(server.URL))
 
-	// OSV has no ecosystem for these, so sending "deb" or "rpm" can only fail.
-	for _, s := range []string{"pkg:deb/gentoo/curl@8.5.0", "pkg:rpm/fedora/curl@8.5.0", "pkg:apk/postmarketos/curl@8.5.0"} {
+	// OSV has no ecosystem for a gentoo, fedora or postmarketos package, or for the generic type.
+	for _, s := range []string{"pkg:deb/gentoo/curl@8.5.0", "pkg:rpm/fedora/curl@8.5.0", "pkg:apk/postmarketos/curl@8.5.0", "pkg:generic/curl@8.5.0"} {
 		p, err := purl.Parse(s)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := source.Query(context.Background(), p); !errors.Is(err, ErrUnsupportedIdentity) {
-			t.Errorf("Query(%s) err = %v, want ErrUnsupportedIdentity", s, err)
+		got, err := source.Query(context.Background(), p)
+		if err != nil || len(got) != 0 {
+			t.Errorf("Query(%s) = %v, %v, want an empty result", s, got, err)
 		}
-		if _, err := source.QueryBatch(context.Background(), []*purl.PURL{p}); !errors.Is(err, ErrUnsupportedIdentity) {
-			t.Errorf("QueryBatch(%s) err = %v, want ErrUnsupportedIdentity", s, err)
+		got2, err := source.QueryBatch(context.Background(), []*purl.PURL{p})
+		if err != nil || len(got2) != 1 || len(got2[0]) != 0 {
+			t.Errorf("QueryBatch(%s) = %v, %v, want one empty slot", s, got2, err)
 		}
 	}
 	if len(requests) != 0 {
-		t.Fatalf("unsupported identities reached OSV: %q", requests)
+		t.Fatalf("packages without an OSV ecosystem reached OSV: %q", requests)
+	}
+
+	var purls []*purl.PURL
+	for _, s := range []string{"pkg:deb/debian/curl@7.88.1-10", "pkg:deb/gentoo/wget@1.0", "pkg:generic/skipped@1", "pkg:pypi/requests@2.0.0", "pkg:rpm/fedora/gone@1"} {
+		p, err := purl.Parse(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		purls = append(purls, p)
+	}
+	got, err := source.QueryBatch(context.Background(), purls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, vs := range got {
+		id := ""
+		if len(vs) > 0 {
+			id = vs[0].ID
+		}
+		ids = append(ids, id)
+	}
+	if want := []string{"curl", "", "", "requests", ""}; !slices.Equal(ids, want) {
+		t.Errorf("batch results = %q, want %q: one slot per input, in input order", ids, want)
+	}
+	if len(requests) != 1 || strings.Count(requests[0], `"ecosystem"`) != 2 {
+		t.Errorf("requests = %q, want one batch with the two queryable packages", requests)
 	}
 }
