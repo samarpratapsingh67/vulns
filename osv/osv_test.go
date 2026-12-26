@@ -277,3 +277,79 @@ func TestSwiftRegistryIdentityRejected(t *testing.T) {
 		t.Errorf("requests = %q", requests)
 	}
 }
+
+func TestDistroPackagesUseOSVDistroEcosystem(t *testing.T) {
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		requests = append(requests, string(body))
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/querybatch" {
+			_, _ = w.Write([]byte(`{"results":[{}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+	source := New(WithBaseURL(server.URL))
+
+	tests := []struct{ purl, ecosystem string }{
+		{"pkg:deb/debian/curl@7.88.1-10", "Debian"},
+		{"pkg:deb/ubuntu/curl@7.88.1-10", "Ubuntu"},
+		{"pkg:rpm/redhat/curl@7.76.1", "Red Hat"},
+		{"pkg:apk/wolfi/curl@8.5.0-r0", "Wolfi"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.purl, func(t *testing.T) {
+			p, err := purl.Parse(tt.purl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			requests = nil
+			if _, err := source.Query(context.Background(), p); err != nil {
+				t.Fatalf("Query: %v", err)
+			}
+			if _, err := source.QueryBatch(context.Background(), []*purl.PURL{p}); err != nil {
+				t.Fatalf("QueryBatch: %v", err)
+			}
+			if len(requests) != 2 {
+				t.Fatalf("requests = %q, want 2", requests)
+			}
+			want := `"ecosystem":"` + tt.ecosystem + `"`
+			for _, body := range requests {
+				if !strings.Contains(body, want) {
+					t.Errorf("request %s does not contain %s", body, want)
+				}
+			}
+		})
+	}
+}
+
+func TestUnknownDistroIdentityRejected(t *testing.T) {
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		requests = append(requests, string(body))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[{}]}`))
+	}))
+	defer server.Close()
+	source := New(WithBaseURL(server.URL))
+
+	// OSV has no ecosystem for these, so sending "deb" or "rpm" can only fail.
+	for _, s := range []string{"pkg:deb/gentoo/curl@8.5.0", "pkg:rpm/fedora/curl@8.5.0", "pkg:apk/postmarketos/curl@8.5.0"} {
+		p, err := purl.Parse(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := source.Query(context.Background(), p); !errors.Is(err, ErrUnsupportedIdentity) {
+			t.Errorf("Query(%s) err = %v, want ErrUnsupportedIdentity", s, err)
+		}
+		if _, err := source.QueryBatch(context.Background(), []*purl.PURL{p}); !errors.Is(err, ErrUnsupportedIdentity) {
+			t.Errorf("QueryBatch(%s) err = %v, want ErrUnsupportedIdentity", s, err)
+		}
+	}
+	if len(requests) != 0 {
+		t.Fatalf("unsupported identities reached OSV: %q", requests)
+	}
+}

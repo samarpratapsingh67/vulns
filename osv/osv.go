@@ -75,10 +75,10 @@ func (s *Source) Name() string {
 
 // Query returns vulnerabilities affecting the package identified by the PURL.
 func (s *Source) Query(ctx context.Context, p *purl.PURL) ([]vulns.Vulnerability, error) {
-	if err := checkIdentity(p); err != nil {
+	ecosystem, err := osvEcosystem(p)
+	if err != nil {
 		return nil, err
 	}
-	ecosystem := purl.EcosystemToOSV(p.Type)
 	name := p.FullName()
 
 	req := queryRequest{
@@ -129,13 +129,14 @@ func (s *Source) QueryBatch(ctx context.Context, purls []*purl.PURL) ([][]vulns.
 
 	queries := make([]queryRequest, len(purls))
 	for i, p := range purls {
-		if err := checkIdentity(p); err != nil {
+		ecosystem, err := osvEcosystem(p)
+		if err != nil {
 			return nil, err
 		}
 		queries[i] = queryRequest{
 			Version: p.Version,
 			Package: packageRef{
-				Ecosystem: purl.EcosystemToOSV(p.Type),
+				Ecosystem: ecosystem,
 				Name:      p.FullName(),
 			},
 		}
@@ -200,6 +201,25 @@ func checkIdentity(p *purl.PURL) error {
 		}
 	}
 	return nil
+}
+
+// osvEcosystem returns the OSV ecosystem for the PURL, or ErrUnsupportedIdentity
+// when OSV has none. Distribution packages are named by type and namespace:
+// pkg:deb/debian is Debian, and a distribution OSV does not list has no
+// ecosystem to query.
+func osvEcosystem(p *purl.PURL) (string, error) {
+	if err := checkIdentity(p); err != nil {
+		return "", err
+	}
+	switch p.Type {
+	case "deb", "rpm", "apk":
+		ecosystem, ok := purl.PURLToOSV(p.Type, p.Namespace)
+		if !ok {
+			return "", fmt.Errorf("%w: OSV has no ecosystem for %s distribution %q", ErrUnsupportedIdentity, p.Type, p.Namespace)
+		}
+		return ecosystem, nil
+	}
+	return purl.EcosystemToOSV(p.Type), nil
 }
 
 // Get fetches a specific vulnerability by ID.
